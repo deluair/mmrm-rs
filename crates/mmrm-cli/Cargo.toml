@@ -1,0 +1,13 @@
+[package]
+name="mmrm-cli"
+version="0.1.0"
+edition="2021"
+license="MIT"
+[dependencies]
+mmrm-core={path="../mmrm-core"}
+[[bin]]
+name="mmrm"
+path="src/main.rs"
+[[bin]]
+name="kernel"
+path="../../benchmarks/kernel.rs"
