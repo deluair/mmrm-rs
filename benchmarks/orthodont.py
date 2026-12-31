@@ -1,9 +1,10 @@
 """Convert the observed Potthoff-Roy data to the two headerless CLI layouts."""
+
 import csv
 import sys
 from pathlib import Path
 
-with Path(__file__).with_name("Orthodont.csv").open() as src:
+with (Path(__file__).resolve().parents[1] / "data/Orthodont.csv").open() as src:
     subjects = {}
     for row in csv.DictReader(src):
         arm = int(row["Sex"] == "Male")
@@ -11,7 +12,7 @@ with Path(__file__).with_name("Orthodont.csv").open() as src:
         subject = row["Subject"]
         value = row["distance"]
         if sys.argv[1:] == ["fit"]:
-            print(subject, (age-8)//2, value, 1, age-11, arm, sep=",")
+            print(subject, (age - 8) // 2, value, 1, age - 11, arm, sep=",")
         elif sys.argv[1:] == ["mi"]:
             subjects.setdefault(subject, [arm]).append(value)
         else:

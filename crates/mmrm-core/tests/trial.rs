@@ -1,10 +1,7 @@
 use mmrm_core::*;
 fn data() -> Vec<Patient> {
     let mut rows = vec![];
-    for l in include_str!("../../../benchmarks/Orthodont.csv")
-        .lines()
-        .skip(1)
-    {
+    for l in include_str!("../../../data/Orthodont.csv").lines().skip(1) {
         let f: Vec<_> = l.split(',').collect();
         let y = f[1].parse().unwrap();
         if f[2] == "8" {

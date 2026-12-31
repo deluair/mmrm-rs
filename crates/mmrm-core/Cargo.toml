@@ -3,3 +3,6 @@ name="mmrm-core"
 version="0.1.0"
 edition="2021"
 license="MIT"
+
+[dependencies]
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }

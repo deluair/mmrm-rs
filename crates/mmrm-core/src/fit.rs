@@ -4,7 +4,13 @@ pub enum Method {
     Ml,
     Reml,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InformationKind {
+    Expected,
+    Observed,
+}
 /// Row-major fixed design with one row per observed visit.
+#[derive(Clone)]
 pub struct Subject {
     pub visits: Vec<usize>,
     pub y: Vec<f64>,
@@ -44,6 +50,13 @@ pub struct Fit {
     pub covariance: Vec<f64>,
     pub log_likelihood: f64,
     pub iterations: usize,
+    pub rank: usize,
+    pub observations: usize,
+    pub patterns: usize,
+    pub score_quadratic: f64,
+    pub condition: f64,
+    basis: M,
+    scales: Vec<f64>,
     phi: M,
     w: M,
     deriv: Vec<M>,
@@ -56,11 +69,23 @@ impl Fit {
     pub fn adjusted_covariance(&self) -> Option<&[f64]> {
         self.kr.as_ref().map(|a| a.2.as_slice())
     }
+    pub(crate) fn estimable(&self, c: &[f64]) -> Result<()> {
+        if c.len() != self.beta.len() || c.iter().any(|a| !a.is_finite()) {
+            return Err("invalid contrast");
+        }
+        if self.rank < c.len() {
+            let v: Vec<_> = c.iter().zip(&self.scales).map(|(x, s)| x / s).collect();
+            let projection = self.basis.t().mv(&self.basis.mv(&v));
+            let error: f64 = v.iter().zip(projection).map(|(x, y)| (x - y).powi(2)).sum();
+            if !error.is_finite() || error > 1e-18 * dot(&v, &v) {
+                return Err("non-estimable contrast: aliased fixed effects");
+            }
+        }
+        Ok(())
+    }
     /// A design row gives an LS-mean. Subtract two rows for a difference.
     pub fn contrast(&self, c: &[f64], kenward_roger: bool) -> Result<Estimate> {
-        if c.len() != self.beta.len() {
-            return Err("contrast dimension");
-        }
+        self.estimable(c)?;
         let v = self.phi.mv(c);
         let g: Vec<_> = self.deriv.iter().map(|d| dot(&v, &d.mv(&v))).collect();
         let df = 2. * dot(c, &v).powi(2) / dot(&g, &self.w.mv(&g));
@@ -85,6 +110,9 @@ impl Fit {
         let q = rows.len() / p;
         if q == 0 || q * p != rows.len() {
             return Err("invalid hypothesis");
+        }
+        for row in rows.chunks(p) {
+            self.estimable(row)?;
         }
         let mut c = M(q, p, rows.to_vec());
         let mut h = c.mul(&self.phi).mul(&c.t());
@@ -137,7 +165,7 @@ impl Fit {
                         return Ok((f, 1, e.df));
                     }
                     if e.df <= 2. {
-                        excess = f64::INFINITY
+                        return Err("undefined joint Satterthwaite moment");
                     } else {
                         excess += 2. / (e.df - 2.)
                     }
@@ -157,6 +185,9 @@ impl Fit {
         if q == 1 {
             let e = self.contrast(rows, true)?;
             return Ok((e.value.powi(2) / e.variance, 1, e.df));
+        }
+        for row in rows.chunks(p) {
+            self.estimable(row)?;
         }
         let c = M(q, p, rows.to_vec());
         let y = c.mv(&self.beta);
@@ -289,6 +320,61 @@ impl Model<'_> {
         }
         Ok((score, info.inv()?, h, ds))
     }
+    // Negative profile Hessian. u = Py, A = P (REML) or B (ML).
+    // H_ij = u'Di P Dj u - I_expected,ij - (u'Dij u - tr(A Dij))/2.
+    fn observed(&self, x: &[f64], s: &State, expected_inv: &M, ds: &[M]) -> Result<M> {
+        let k = x.len();
+        let p = self.p;
+        let mut info = expected_inv.inv()?;
+        for a in &mut info.2 {
+            *a = -*a;
+        }
+        let mut cross = M::new(k, p);
+        let mut residual = M::new(self.t.len(), self.t.len());
+        let mut r = s.beta.clone();
+        r.push(-1.);
+        let rr = M::make(p + 1, p + 1, |i, j| r[i] * r[j]);
+        let mut ext = M::new(p + 1, p + 1);
+        if self.method == Method::Reml {
+            for i in 0..p {
+                for j in 0..p {
+                    ext[(i, j)] = s.phi[(i, j)]
+                }
+            }
+        }
+        for (g, b) in self.groups.iter().zip(&s.blocks) {
+            let u = b.mul(&g.project(&rr)).mul(b);
+            let mut a = u.clone();
+            a.add(-g.n, b);
+            a.add(1., &b.mul(&g.project(&ext)).mul(b));
+            for (i, &l) in g.v.iter().enumerate() {
+                for (j, &m) in g.v.iter().enumerate() {
+                    residual[(l, m)] += a[(i, j)];
+                }
+            }
+            let d: Vec<_> = ds.iter().map(|v| v.sub(&g.v, &g.v)).collect();
+            for i in 0..k {
+                let left = b.mul(&d[i]);
+                let z = g.contract(&left.mul(b), p + 1).mv(&r);
+                for j in 0..p {
+                    cross[(i, j)] += z[j];
+                }
+                let t = left.mul(&u);
+                for j in 0..=i {
+                    info[(i, j)] += t.inner(&d[j]);
+                }
+            }
+        }
+        info.add(-1., &cross.mul(&s.phi).mul(&cross.t()));
+        for i in 0..k {
+            for j in 0..=i {
+                info[(i, j)] -= 0.5 * residual.inner(&self.cov.eval(self.t, x, Some(i), Some(j)));
+                info[(j, i)] = info[(i, j)];
+            }
+        }
+        info.inv()
+            .map_err(|_| "observed information not positive definite")
+    }
     fn adjust(&self, x: &[f64], s: &State, w: &M, h: &[M], ds: &[M]) -> M {
         let n = self.t.len();
         let p = self.p;
@@ -327,20 +413,27 @@ impl Model<'_> {
     }
 }
 pub fn fit(data: &[Subject], times: &[f64], cov: Covariance, method: Method) -> Result<Fit> {
-    if !crate::cov::valid(times) || data.is_empty() {
-        return Err("require increasing visit times and subjects");
+    fit_with_information(data, times, cov, method, InformationKind::Expected)
+}
+pub fn fit_with_information(
+    data: &[Subject],
+    times: &[f64],
+    cov: Covariance,
+    method: Method,
+    information: InformationKind,
+) -> Result<Fit> {
+    if !crate::cov::valid(times) || data.len() < 2 {
+        return Err("require increasing visit times and at least two subjects");
     }
-    let p = data[0].x.len() / data[0].y.len().max(1);
+    let width = data[0].x.len() / data[0].y.len().max(1);
     let mut groups = std::collections::BTreeMap::new();
     let mut n = 0;
-    let mut xx = M::new(p, p);
-    let mut xy = vec![0.; p];
     for s in data {
         let m = s.y.len();
-        if p == 0
+        if width == 0
             || m == 0
             || m != s.visits.len()
-            || s.x.len() != p * m
+            || s.x.len() != width * m
             || s.visits[m - 1] >= times.len()
             || s.visits.windows(2).any(|w| w[0] >= w[1])
             || s.x.iter().chain(&s.y).any(|a| !a.is_finite())
@@ -348,29 +441,59 @@ pub fn fit(data: &[Subject], times: &[f64], cov: Covariance, method: Method) -> 
             return Err("invalid subject");
         }
         n += m;
-        for (row, y) in s.x.chunks(p).zip(&s.y) {
-            for i in 0..p {
-                xy[i] += row[i] * y;
-                for j in 0..p {
-                    xx[(i, j)] += row[i] * row[j]
-                }
+    }
+    // X = U S V' diag(scales). Work in U to avoid squaring the condition
+    // number, then map coefficients and both covariance estimates back.
+    let mut design =
+        nalgebra::DMatrix::from_iterator(width, n, data.iter().flat_map(|s| s.x.iter().copied()))
+            .transpose();
+    let mut scales = Vec::with_capacity(width);
+    for mut col in design.column_iter_mut() {
+        let scale = col.amax();
+        let scale = if scale == 0. { 1. } else { scale };
+        col /= scale;
+        scales.push(scale);
+    }
+    let svd = design
+        .try_svd(true, true, f64::EPSILON, 1000)
+        .ok_or("design SVD did not converge")?;
+    let d = svd.singular_values;
+    let tol = d[0] * f64::EPSILON * n.max(width) as f64;
+    let p = d.iter().take_while(|&&v| v > tol).count();
+    if p == 0 || n <= p {
+        return Err("insufficient residual degrees of freedom");
+    }
+    let u = svd.u.unwrap();
+    let vt = svd.v_t.unwrap();
+    let basis = M::make(p, width, |i, j| vt[(i, j)]);
+    let back = M::make(width, p, |i, j| basis[(j, i)] / d[j] / scales[i]);
+    let forward = M::make(p, width, |i, j| basis[(i, j)] * d[i] * scales[j]);
+    let jacobian = if method == Method::Ml {
+        0.
+    } else {
+        d.iter().take(p).map(|v| v.ln()).sum::<f64>()
+            + if width == p {
+                scales.iter().map(|v| v.ln()).sum()
+            } else {
+                0.
             }
-        }
-    }
-    if n <= p {
-        return Err("insufficient observations");
-    }
-    let offset = xx.inv()?.mv(&xy);
+    };
+    let y = nalgebra::DVector::from_iterator(n, data.iter().flat_map(|s| s.y.iter().copied()));
+    let offset = u.columns(0, p).tr_mul(&y);
     let mut rss = 0.;
+    let mut start = 0;
+    let mut a = M::new(times.len(), p + 1);
     for s in data {
         let m = s.y.len();
-        let a = M::make(m, p + 1, |i, j| {
-            if j == p {
-                s.y[i] - dot(&s.x[i * p..(i + 1) * p], &offset)
-            } else {
-                s.x[i * p + j]
+        for i in 0..m {
+            let mut res = s.y[i];
+            for j in 0..p {
+                a[(i, j)] = u[(start + i, j)];
+                res -= a[(i, j)] * offset[j];
             }
-        });
+            a[(i, p)] = res;
+        }
+        start += m;
         let g = groups.entry(&s.visits).or_insert_with(|| Group {
             v: s.visits.clone(),
             n: 0.,
@@ -387,6 +510,9 @@ pub fn fit(data: &[Subject], times: &[f64], cov: Covariance, method: Method) -> 
                 }
             }
         }
+    }
+    if !rss.is_finite() || rss <= (f64::EPSILON * n as f64).powi(2) * y.norm_squared() {
+        return Err("no residual variation at working precision");
     }
     let model = Model {
         groups: groups.into_values().collect(),
@@ -407,19 +533,31 @@ pub fn fit(data: &[Subject], times: &[f64], cov: Covariance, method: Method) -> 
         let step = w.mv(&score);
         let gain = dot(&score, &step);
         if (0. ..1e-12).contains(&gain) {
-            let kr = (method == Method::Reml).then(|| model.adjust(&x, &s, &w, &h, &ds));
-            for (b, a) in s.beta.iter_mut().zip(offset) {
+            let w = match information {
+                InformationKind::Expected => w,
+                InformationKind::Observed => model.observed(&x, &s, &w, &ds)?,
+            };
+            let expand = |v: &M| back.mul(v).mul(&back.t());
+            let kr = (method == Method::Reml).then(|| expand(&model.adjust(&x, &s, &w, &h, &ds)));
+            for (b, a) in s.beta.iter_mut().zip(offset.iter()) {
                 *b += a
             }
             return Ok(Fit {
-                beta: s.beta,
+                beta: back.mv(&s.beta),
+                rank: p,
+                observations: n,
+                patterns: model.groups.len(),
+                score_quadratic: gain,
+                condition: d[0] / d[p - 1],
+                basis,
+                scales,
                 theta: x,
                 covariance: s.v.2,
-                log_likelihood: s.ll,
+                log_likelihood: s.ll - jacobian,
                 iterations,
-                phi: s.phi,
+                phi: expand(&s.phi),
                 w,
-                deriv: h,
+                deriv: h.iter().map(|m| forward.t().mul(m).mul(&forward)).collect(),
                 kr,
             });
         }

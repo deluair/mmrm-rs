@@ -20,9 +20,9 @@ pub struct Chain {
     pub thin: usize,
     pub draws: usize,
 }
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 impl Rng {
-    fn uniform(&mut self) -> f64 {
+    pub(crate) fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -274,6 +274,12 @@ pub fn impute(
     }) {
         return Err("invalid patient");
     }
+    let mut centered = p.to_vec();
+    let center = p[0].baseline;
+    for patient in &mut centered {
+        patient.baseline -= center;
+    }
+    let p = centered.as_slice();
     let arms = [Regression::new(p, false)?, Regression::new(p, true)?];
     let mut y = M::new(p.len(), n);
     for arm in &arms {
@@ -281,6 +287,24 @@ pub fn impute(
             let values: Vec<_> = arm.ids.iter().filter_map(|&i| p[i].y[j]).collect();
             if values.len() < 3 {
                 return Err("insufficient observed outcomes");
+            }
+            let mut observed = arm
+                .ids
+                .iter()
+                .filter(|&&i| p[i].y[j].is_some())
+                .map(|&i| p[i].baseline);
+            let first = observed.next().unwrap();
+            if observed.all(|x| x == first) {
+                return Err("unidentified baseline slope at visit");
+            }
+            for k in 0..j {
+                if !arm
+                    .ids
+                    .iter()
+                    .any(|&i| p[i].y[k].is_some() && p[i].y[j].is_some())
+                {
+                    return Err("unobserved covariance pair");
+                }
             }
             let avg = values.iter().sum::<f64>() / values.len() as f64;
             for &i in &arm.ids {
@@ -318,7 +342,7 @@ pub fn ancova(p: &[Patient], y: &[f64]) -> Result<Estimate> {
         return Err("invalid endpoint");
     }
     let x = M::make(p.len(), 3, |i, j| {
-        [1., p[i].treated as u8 as f64, p[i].baseline][j]
+        [1., p[i].treated as u8 as f64, p[i].baseline - p[0].baseline][j]
     });
     let v = x.t().mul(&x).inv()?;
     let b = v.mul(&x.t()).mv(y);
@@ -332,6 +356,17 @@ pub fn ancova(p: &[Patient], y: &[f64]) -> Result<Estimate> {
 }
 /// Rubin's large-sample reference degrees of freedom.
 pub fn pool(e: &[Estimate]) -> Result<Estimate> {
+    Ok(pool_components(e)?.estimate)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rubin {
+    pub estimate: Estimate,
+    pub within: f64,
+    pub between: f64,
+}
+
+pub fn pool_components(e: &[Estimate]) -> Result<Rubin> {
     if e.len() < 2
         || e.iter()
             .any(|a| !a.value.is_finite() || !a.variance.is_finite() || a.variance < 0.)
@@ -341,16 +376,25 @@ pub fn pool(e: &[Estimate]) -> Result<Estimate> {
     let m = e.len() as f64;
     let value = e.iter().map(|a| a.value).sum::<f64>() / m;
     let within = e.iter().map(|a| a.variance).sum::<f64>() / m;
-    let inflation =
-        (1. + 1. / m) * e.iter().map(|a| (a.value - value).powi(2)).sum::<f64>() / (m - 1.);
-    Ok(Estimate {
-        value,
-        variance: within + inflation,
-        df: if inflation == 0. {
-            f64::INFINITY
-        } else {
-            (m - 1.) * (1. + within / inflation).powi(2)
+    let between = e.iter().map(|a| (a.value - value).powi(2)).sum::<f64>() / (m - 1.);
+    let inflation = (1. + 1. / m) * between;
+    let variance = within + inflation;
+    if !variance.is_finite() || !value.is_finite() {
+        return Err("nonfinite pooled moments");
+    }
+    let df = if inflation == 0. {
+        f64::INFINITY
+    } else {
+        (m - 1.) * (1. + within / inflation).powi(2)
+    };
+    Ok(Rubin {
+        estimate: Estimate {
+            value,
+            variance,
+            df,
         },
+        within,
+        between,
     })
 }
 

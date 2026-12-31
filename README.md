@@ -1,23 +1,95 @@
 # mmrm-rs
 
-Dependency-free Rust for Gaussian repeated-measures models and reference-based multiple imputation. The library accepts explicit fixed-effect designs, incomplete visit schedules and linear hypotheses. The CLI reads headerless CSV on standard input.
+Fit Gaussian longitudinal models by ML or REML, estimate linear contrasts, and run controlled multiple imputation with Rubin pooling. The Rust library accepts explicit fixed-effect designs. The CLI reads CSV and JSON.
 
-## Run
+## Reproduce the analyses
 
 ```sh
-cargo build --release
-python3 benchmarks/orthodont.py fit | target/release/mmrm fit un reml 8,10,12,14 0,1,0
+cargo build --release --locked --bin mmrm
+target/release/mmrm fit cs reml 8,10,12,14 0,1 \
+  --file data/Orthodont.csv --columns Subject,age,distance,1,age
+target/release/mmrm fit un reml 8,10,12,14 0,1,0 observed \
+  --file data/Orthodont.csv --columns Subject,age,distance,1,age,Sex=Male
+target/release/mmrm ancova --file data/cms_hcris_fy2024_sth.csv \
+  --columns rural,ln:discharges,ln:alos
 python3 benchmarks/orthodont.py mi | target/release/mmrm mi cir 500 42 100 5
 ```
 
-The first command estimates the age slope in the [Potthoff–Roy Orthodont measurements](https://vincentarelbundock.github.io/Rdatasets/doc/nlme/Orthodont.html) from nlme via Rdatasets. It gives 0.674651 mm/year, KR variance 0.005113 and 26 denominator df. The second uses age 8 as baseline and masks every fifth subject's final outcome. The groups represent sex in this observational example. The difference has no treatment interpretation.
+## Empirical results
 
-* `fit COV METHOD TIMES CONTRAST` reads `id,visit,y,x1,...,xp`. Include the intercept explicitly. Omit missing visits. Use increasing zero-based indices per ID, comma-separated scheduled times and a contrast of width p. Choose `ml` or `reml`. Output includes the unadjusted variance and, with REML, the KR variance.
-* `mi STRATEGY DRAWS SEED BURN THIN` reads one `arm,baseline,event,y1,...,ym` row per person. Arm 0 is reference and 1 is active. Use `NA` for missing outcomes. Event is the first zero-based visit subject to the reference assumption, or m for none. Choose `mar`, `j2r`, `cr` or `cir`. The CLI pools active minus reference at the last visit using common-slope baseline ANCOVA. Both formats use plain fields without quoting.
+[Orthodont](https://stat.ethz.ch/R-manual/R-devel/library/nlme/html/Orthodont.html) follows 27 children over four visits. CS estimates a common linear trend. The UN fit adds a sex indicator and uses observed information. These are observational growth estimates.
 
-## Library
+The [FY 2024 hospital extract](data/MANIFEST.md) contains 2,977 distinct provider codes. The outcome is the natural log of inpatient days per discharge. ANCOVA compares the supplied rural groups at equal log discharge volume. The coefficient is an association within this extract. The original selection filters could not be confirmed.
 
-Add `mmrm-core` as a path dependency from `crates/mmrm-core`. Matrices are row-major. With fixed columns for intercept, treatment, centered baseline, visit indicator and treatment × visit, the adjusted difference at the second visit is:
+<!-- measurements -->
+
+| Sample and model | Contrast | Estimate | SE | df |
+|---|---|---:|---:|---:|
+| Orthodont, CS REML | Age slope (mm/year) | 0.660185 | 0.061504 (KR) | 80.0000 |
+| Orthodont, UN REML with sex | Age slope (mm/year) | 0.674651 | 0.071185 (KR) | 26.0000 |
+| HCRIS, log stay on rural and log discharges | Rural 1 minus 0 (log days) | 0.030522 | 0.010194 (HC3) | n/a |
+
+### Masked endpoint sensitivity analysis
+
+The converter masks age 14 for every fifth child starting with the first. Age 8 is baseline. Each strategy uses seed 42, 100 burn-in iterations, thinning by 5 and 500 retained draws. Differences are male minus female in mm at common baseline. Variances are in mm².
+
+| Strategy | Difference | Within | Between | Total | Rubin df |
+|---|---:|---:|---:|---:|---:|
+| MAR | 2.517558 | 0.645592 | 0.059092 | 0.704802 | 70703.41 |
+| J2R | 2.155063 | 0.821795 | 0.070816 | 0.892753 | 78989.35 |
+| CR | 2.303755 | 0.692429 | 0.037797 | 0.730301 | 185548.09 |
+| CIR | 2.320954 | 0.695725 | 0.044101 | 0.739914 | 139904.79 |
+
+### Same-host kernel timings
+
+Apple M5 Max, 2026-12-31 UTC. The ratio is engine median divided by Rust median. Errors are absolute differences from Rust.
+
+| Kernel | Engine | Median ms | Ratio | Checksum | Checksum error | Max cell error |
+|---|---|---:|---:|---:|---:|---:|
+| CS REML | Rust | 0.082041 | 1.00× | 9.6254844738343497 | 0.000e+00 | 0.000e+00 |
+| CS REML | Clang | 0.096000 | 1.17× | 9.6254844738343497 | 0.000e+00 | 1.776e-14 |
+| CS REML | NumPy | 0.595375 | 7.26× | 9.6254844738343497 | 0.000e+00 | 3.553e-14 |
+| CS REML | SciPy | 1.696416 | 20.68× | 9.6254844738343479 | 1.776e-15 | 3.553e-14 |
+| ANCOVA HC3 | Rust | 0.345917 | 1.00× | 0.014464798917651431 | 0.000e+00 | 0.000e+00 |
+| ANCOVA HC3 | Clang | 0.465000 | 1.34× | 0.014464798917651431 | 0.000e+00 | 6.939e-18 |
+| ANCOVA HC3 | NumPy | 1.184875 | 3.43× | 0.014464798917651431 | 0.000e+00 | 9.021e-17 |
+| ANCOVA HC3 | statsmodels | 30.578000 | 88.40× | 0.014464798917646767 | 4.665e-15 | 1.505e-14 |
+
+<!-- /measurements -->
+
+The [measurement record](benchmarks/results.json) includes input hashes, host and compiler versions, raw nanoseconds and independent dense-fit errors. Rscript was absent from PATH on the recorded host. No SAS or R timings are claimed.
+
+* **CS REML** fits 4,096 whole-child bootstrap samples (442,368 visit rows). Each fit returns intercept, slope and the two covariance eigenvalues. For balanced observations and a common linear time trend, the between-child and within-child projections give a closed-form REML fit. NumPy computes centered residuals. SciPy solves all response columns together by pivoted least squares.
+* **ANCOVA HC3** fits 128 stratified hospital bootstrap samples (381,056 rows). Each fit returns the adjusted log difference and its HC3 variance. NumPy batches the centered regressions. Statsmodels fits each sample with OLS and HC3. These are resampled workloads drawn from the original cohorts.
+
+Each engine runs single-threaded with two warmups and nine measured batches. Timers exclude process startup, parsing, resampling, transfer and checksums. Native code uses preallocated output, tiled replicate lanes and fused multiply-adds. Python timings include NumPy or library temporaries. Both native builds target the host CPU. The checksum is the arithmetic mean of all output cells. Verification compares every cell in every run with absolute tolerance 1e-10. Short timings vary by host load. The results do not measure iterative unstructured fitting, MI chain speed or end-to-end CLI latency.
+
+## Input and inference
+
+* `fit COV METHOD TIMES CONTRAST [OPTION]` accepts headerless `id,visit,y,x1,...,xp` on stdin. Use zero-based visit indices, increasing comma-separated scheduled times, and one contrast weight per design column. Include an intercept explicitly. Choose `ml` or `reml`.
+* `--file PATH` reads CSV with quoting or a `.json` array of row arrays. With `--columns SPEC`, CSV needs a header and JSON needs an array of objects. List fields in the same positional order. For named longitudinal input, supply actual scheduled times in the visit field. Use `1` for an intercept, `name=level` for an indicator and `ln:name` for a natural log.
+* Empty fields, JSON null, `NA`, `N/A`, `NaN`, `null` and `.` denote missing outcomes. The fitter sorts visits by subject, omits missing responses and reports their count. Duplicate visits, unknown times and missing predictors for observed outcomes are errors. Use JSON null or a quoted missing token in valid JSON.
+* `ancova` takes complete `arm,baseline,endpoint` rows and returns the common-slope adjusted difference and HC3 variance. Arm codes are 0 and 1.
+* `mi STRATEGY DRAWS SEED BURN THIN` takes wide `arm,baseline,event,y1,...,ym` rows. Event is the first zero-based visit under the reference assumption, or m for none. Arm 0 is reference. The CLI pools arm 1 minus arm 0 at the final visit with baseline adjustment.
+
+### Covariance and estimation
+
+| COV | Unconstrained parameters |
+|---|---|
+| un | Lower Cholesky triangle by row, log diagonal |
+| toep | Log SD and tanh partial correlations via Durbin–Levinson |
+| ar1 | Log SD and tanh lag-one correlation |
+| arh1 | Visit-specific log SDs and one tanh lag-one correlation |
+| cs | Log SD and logistic correlation in (−1/(m−1), 1) |
+| sp | Log SD and log decay d, correlation exp(−exp(d) × time gap) |
+
+Only spatial power uses elapsed time. The other structures use scheduled visit indices. Subjects share one covariance. The fitter uses a column-scaled SVD, profiles GLS in an orthonormal basis and aggregates cross-products by observed visit pattern. Fisher scoring uses analytic derivatives and step halving. Output includes numerical rank, retained singular-value ratio, pattern count, iterations and the score quadratic.
+
+The rank threshold is the largest scaled singular value times machine epsilon times the larger design dimension. Aliased coefficients use the minimum-norm solution in scaled coordinates. Interpret only estimable contrasts. For a deficient design the REML determinant uses retained scaled principal coordinates. Compare REML likelihoods only under the same fixed design and basis.
+
+### Contrasts and uncertainty
+
+Use `mmrm-core` from `crates/mmrm-core`. A design row estimates an LS-mean. Subtract or average rows to specify a population contrast. For columns intercept, arm, centered baseline, visit indicator and arm × visit, the second-visit arm contrast is
 
 ```rust
 use mmrm_core::{fit, Covariance, Estimate, Method, Result, Subject};
@@ -28,49 +100,31 @@ fn endpoint(subjects: &[Subject]) -> Result<Estimate> {
 }
 ```
 
-Pass a design row at the desired covariate values for an LS-mean, or average rows over a prespecified population. Use `false` for Satterthwaite inference. `joint_kr` and `joint_satterthwaite` take stacked rows and return F, numerator df and denominator df. `impute` streams subject-major completed data into an analysis callback. `pool` combines its scalar estimates.
+For Φ = (XᵀV⁻¹X)⁻¹ and v = cᵀΦc, scalar Satterthwaite df are 2v²/(gᵀWg), with gradient g and inverse information W. The default uses expected information. The `observed` option uses the negative profile Hessian at convergence. REML also returns the full [Kenward–Roger covariance adjustment](https://cran.r-project.org/web/packages/mmrm/vignettes/kenward.html), including mixed second derivatives in the stated parameterization. Scalar KR uses the same moment df. Library methods `joint_kr` and `joint_satterthwaite` return F and both df. These are small-sample approximations.
 
-## Statistical conventions
+Alternative fit options return an additional variance. The printed model df apply only to model-based inference.
 
-For stacked observed records, let B = V⁻¹, Φ = (XᵀBX)⁻¹ and P = B − BXΦXᵀB. The profiled ML deviance is log|V| + yᵀPy + N log(2π). REML adds log|XᵀBX| − p log(2π). Fisher scoring uses step halving, analytic scores and expected information. Subjects sharing observed visits reuse cross-products and Cholesky factors.
-
-| CLI | Unconstrained parameters in order |
+| Option | Calculation |
 |---|---|
-| un | Lower triangle of L by row, log diagonal, V = LLᵀ |
-| toep | Log SD and tanh-transformed partial correlations via Durbin–Levinson |
-| ar1 | Log SD and tanh-transformed lag-one correlation |
-| arh1 | One log SD per visit and a common AR(1) correlation |
-| cs | Log SD and logistic correlation mapped into (−1/(m−1), 1) |
-| sp | Log SD and log decay d, correlation exp(−exp(d) × absolute time difference) |
+| `hc0`, `hc1`, `hc2`, `hc3` | Whitened GLS scores, respectively uncorrected, residual-df corrected, or divided in the meat by (1−h) or (1−h)² |
+| `crv1`, `crv2`, `crv3` | Subject clusters with G/(G−1) × (N−1)/(N−rank), or residual adjustment by (I−Hgg) to powers −1/2 or −1 |
+| `hac LAGS` | Within-subject Bartlett weights by scheduled index gap, reset at each subject |
+| `bootstrap DRAWS SEED` | Resample whole subjects, refit and report the sample variance. A failed replicate aborts the run. |
 
-Only spatial power uses physical time gaps. Structured models enforce their covariance constraints before Cholesky factorization. Unstructured models optimize the factor directly.
-
-For variance v = cᵀΦc and gradient g, scalar df = 2v²/(gᵀWg), where W is inverse expected information. Full [Kenward–Roger](https://cran.r-project.org/web/packages/mmrm/vignettes/kenward.html) uses the same scalar df with adjusted covariance Φ + 2Φ Σᵢⱼ Wᵢⱼ(Qᵢⱼ − PᵢΦPⱼ − Rᵢⱼ/4) Φ. Hyperdual arithmetic retains the second derivatives in R. Joint KR uses both trace moments and F scaling. Joint Satterthwaite uses the Fai–Cornelius eigenvector decomposition. These are small-sample approximations. Parameterization and choice of information affect comparisons with other software.
+Sandwich estimators condition on the fitted working covariance. HC and HAC depend on visit order after triangular whitening. CRV3 here uses unscaled cluster leverage adjustment.
 
 ### Controlled imputation
 
-Each arm has a multivariate normal regression on intercept and baseline with visit-specific coefficients and unstructured covariance. MAR data augmentation alternates inverse-Wishart and matrix-normal parameter draws with conditional outcome draws under the prior proportional to |Σ|⁻⁽ᵐ⁺¹⁾⁄². Sensitivity draws stay separate from the MAR chain.
+Each arm fits a multivariate normal regression on intercept and baseline with unstructured covariance. The MAR chain alternates inverse-Wishart and matrix-normal parameter draws with conditional outcome draws under the prior proportional to |Σ|⁻⁽ᵐ⁺¹⁾⁄². Only missing cells change. Sensitivity draws condition on all retained observations and stay separate from the chain.
 
-Following [Carpenter, Roger and Kenward (2013)](https://doi.org/10.1080/10543406.2013.834911), J2R switches the post-event mean to reference. CIR preserves the last pre-event mean difference and adds reference increments. Both retain the active pre-event covariance and use reference conditional slopes and residual covariance. CR uses the reference joint distribution throughout for affected patients. Sampling conditions on all observed values, including retained post-event observations. Rubin total variance is Ū + (1 + 1/M)B between and within imputations, where B is the sample variance of estimates. Pooling uses large-sample Rubin df.
+Following [Carpenter, Roger and Kenward (2013)](https://doi.org/10.1080/10543406.2013.834911), `j2r` switches post-event means to reference. `cir` adds reference increments to the last pre-event arm mean. Both preserve the active pre-event covariance and use reference conditional slopes and residual covariance. `cr` uses the reference joint distribution for affected patients. `mar` keeps the patient's arm model. Rubin total variance is mean within-imputation variance plus (1 + 1/M) times the sample variance of M estimates. `pool_components` exposes both components. Zero between-imputation variance gives infinite large-sample df.
 
-## Measurement
+## Local verification and limits
 
-[Recorded samples and versions](benchmarks/results.json) on Apple M4, two warmups then 11 in-process measurements per implementation. Each run applies μ + Lz to 512 blocks of 512 eight-coordinate draws. Fixed binary fractions make the sum of squares exactly comparable across operation orders. All three returned **3140483.1070608646**.
+Run `./scripts/verify.sh` with recent stable Rust, rustfmt, Clippy, Clang and Python 3.11+ with NumPy, SciPy and statsmodels. Set `PYTHON` to select the interpreter. It reruns the comparisons and checks the saved tables. Use `MMRM_RECORD=1 ./scripts/verify.sh` to refresh the JSON and tables on a measurement host. See the [ledger](docs/CODEBASE_LEDGER.md) for validation tolerances.
 
-| Implementation | Median ms | Time / Rust |
-|---|---:|---:|
-| Rust release | 0.575 | 1.00× |
-| Clang -O3 | 1.009 | 1.76× |
-| NumPy matmul + broadcast | 2.118 | 3.69× |
+Singular covariance information, numerical boundaries or a failed line search can stop a fit. Large unstructured schedules and many distinct patterns are expensive. The imputer requires two arms, observed baselines, identifiable visit regressions and co-observed visit pairs. These checks cannot establish posterior propriety or chain mixing. Assess convergence and Monte Carlo error separately.
 
-This measures only the allocation-free triangular transform. It excludes process startup, input preparation, random generation, factorization and analysis. Rust uses a four-draw unrolled path for eight coordinates. C uses scalar source loops with compiler vectorization. NumPy uses batched dense multiplication. End-to-end fit and MI speedups remain unmeasured.
+The implementation has no regulatory qualification or independent SAS, mmrm or rbmi validation. For ICH E9(R1) analyses, prespecify the population, intervention, endpoint, intercurrent-event strategy and summary measure. Validate the model and sensitivity assumptions against the analysis plan.
 
-## Verification and limits
-
-Run `scripts/verify.sh` locally with recent stable Rust, rustfmt, Clang, Python 3, NumPy and SciPy. It regenerates the JSON. See the [codebase ledger](docs/CODEBASE_LEDGER.md) for checks and tolerances.
-
-The fitter assumes independent subjects, one common covariance and a full-rank design. Large panels or many distinct missingness patterns can be expensive. Singular information, numerical boundaries or failed convergence can return errors. The Bayesian imputer assumes two arms and an observed baseline. Check posterior propriety, mixing and Monte Carlo error independently. The seed controls a SplitMix64 stream with Box–Muller normals.
-
-This release has no independent SAS or regulatory qualification. For ICH E9(R1) use, prespecify the population, intervention, outcome, intercurrent-event handling and summary measure. Justify the missing-data assumptions and validate the implementation against the study analysis plan before clinical use.
-
-MIT for the software. The included measurements are attributed above.
+MIT for the software. See the [data manifest](data/MANIFEST.md) for source attribution.

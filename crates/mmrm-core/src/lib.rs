@@ -14,3 +14,8 @@ pub struct Estimate {
     pub variance: f64,
     pub df: f64,
 }
+
+mod robust;
+pub use robust::*;
+mod batch;
+pub use batch::*;

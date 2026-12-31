@@ -1,32 +1,45 @@
-use std::{hint::black_box, time::Instant};
-const N: usize = 8;
-const M: usize = 512;
-const B: usize = 512;
-fn main() {
-    let mean: Vec<_> = (0..N).map(|i| i as f64 / 8.).collect();
-    let l: Vec<_> = (0..N * N)
-        .map(|i| {
-            if i / N == i % N {
-                1.
-            } else {
-                (1 + i % N) as f64 / 32.
-            }
-        })
-        .collect();
-    let input: Vec<_> = (0..N * M * B)
-        .map(|i| ((i * 73 % 1021) as f64 - 510.) / 256.)
-        .collect();
-    let mut buf = input.clone();
-    for run in 0..13 {
-        buf.copy_from_slice(&input);
+use std::{
+    hint::black_box,
+    io::{Read, Write},
+    time::Instant,
+};
+fn measure<const P: usize>(b: usize, mut run: impl FnMut(&mut [[f64; P]])) {
+    let mut output = vec![[0.; P]; b];
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    for i in 0..11 {
         let start = Instant::now();
-        for z in buf.as_chunks_mut::<{ N * M }>().0 {
-            mmrm_core::transform(&mean, &l, z).unwrap()
+        run(black_box(&mut output));
+        black_box(&output);
+        let elapsed = start.elapsed().as_nanos() as u64;
+        if i >= 2 {
+            stdout.write_all(&elapsed.to_ne_bytes()).unwrap();
+            for value in output.as_flattened() {
+                stdout.write_all(&value.to_ne_bytes()).unwrap();
+            }
         }
-        black_box(&buf);
-        let ns = start.elapsed().as_nanos();
-        if run >= 2 {
-            println!("{} {}", ns, buf.iter().map(|a| a * a).sum::<f64>())
+    }
+}
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let b: usize = args[2].parse().unwrap();
+    let n: usize = args[3].parse().unwrap();
+    let mut buf = vec![];
+    std::io::stdin().read_to_end(&mut buf).unwrap();
+    let input: Vec<_> = buf
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&v| f64::from_ne_bytes(v))
+        .collect();
+    match args[1].as_str() {
+        "cs" => {
+            let (times, y) = input.split_at(input.len() / (1 + n * b));
+            measure::<4>(b, |out| mmrm_core::balanced_cs(times, n, y, out).unwrap());
         }
+        "ancova" => {
+            let (a, c) = input.split_at(n * 2 * b);
+            measure::<2>(b, |out| mmrm_core::ancova_hc3([a, c], out).unwrap());
+        }
+        _ => panic!("unknown benchmark"),
     }
 }
